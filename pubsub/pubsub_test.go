@@ -1,6 +1,7 @@
 package pubsub_test
 
 import (
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -394,5 +395,185 @@ func TestBroker_ConcurrentSubscribeAndPublish_NoPanicAndReceivesSomeMessages(t *
 		// ok
 	case <-time.After(drainTime + 100*time.Millisecond):
 		t.Fatalf("expected at least one subscriber to receive at least one message under concurrency")
+	}
+}
+
+func TestBroker_Close_IsIdempotent(t *testing.T) {
+	b := NewBroker()
+
+	if err := b.Close(); err != nil {
+		t.Fatalf("first Close() returned error: %v", err)
+	}
+	if err := b.Close(); err != nil {
+		t.Fatalf("second Close() returned error: %v", err)
+	}
+}
+
+func TestBroker_PublishAfterClose_ReturnsErrClosed(t *testing.T) {
+	b := NewBroker()
+
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close() returned error: %v", err)
+	}
+
+	err := b.Publish("news", "x")
+	if err == nil {
+		t.Fatalf("expected error, got nil")
+	}
+	if !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected errors.Is(err, ErrClosed)=true; got err=%v", err)
+	}
+}
+
+func TestBroker_SubscribeAfterClose_ReturnsErrClosed(t *testing.T) {
+	b := NewBroker()
+
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close() returned error: %v", err)
+	}
+
+	ch, err := b.Subscribe("news")
+	if err == nil {
+		t.Fatalf("expected error, got nil")
+	}
+	if ch != nil {
+		t.Fatalf("expected nil channel on error, got non-nil")
+	}
+	if !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected errors.Is(err, ErrClosed)=true; got err=%v", err)
+	}
+}
+
+func TestBroker_Close_ClosesSubscriberChannels(t *testing.T) {
+	b := NewBroker()
+
+	ch, err := b.Subscribe("news")
+	if err != nil {
+		t.Fatalf("Subscribe returned error: %v", err)
+	}
+
+	// Publish one message so the subscriber channel is definitely "live".
+	if err := b.Publish("news", "hello"); err != nil {
+		t.Fatalf("Publish returned error: %v", err)
+	}
+
+	// Drain the message.
+	select {
+	case <-ch:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatalf("timed out waiting to drain message")
+	}
+
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close() returned error: %v", err)
+	}
+
+	// After Close, the channel must be closed.
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Fatalf("expected subscriber channel to be closed (ok=false), but it was open")
+		}
+	case <-time.After(200 * time.Millisecond):
+		t.Fatalf("timed out waiting for subscriber channel to close")
+	}
+}
+
+func TestBroker_Close_RacingWithPublish_DoesNotDeadlockOrPanic(t *testing.T) {
+	b := NewBroker()
+
+	// Ensure there is at least one subscriber so Publish has work to do.
+	ch, err := b.Subscribe("news")
+	if err != nil {
+		t.Fatalf("Subscribe returned error: %v", err)
+	}
+
+	stopDrain := make(chan struct{})
+	var drainWG sync.WaitGroup
+	drainWG.Add(1)
+	go func() {
+		defer drainWG.Done()
+		for {
+			select {
+			case <-stopDrain:
+				return
+			case _, ok := <-ch:
+				if !ok {
+					return
+				}
+			}
+		}
+	}()
+
+	// Fire publishes concurrently while closing.
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			_ = b.Publish("news", "x") // may succeed or return ErrClosed; both are fine
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		// Give publisher a moment to start.
+		time.Sleep(10 * time.Millisecond)
+		_ = b.Close()
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		// ok
+	case <-time.After(1 * time.Second):
+		t.Fatalf("publish/close race did not complete in time (possible deadlock)")
+	}
+
+	close(stopDrain)
+	drainWG.Wait()
+}
+
+func TestBroker_Close_RacingWithSubscribe_DoesNotDeadlockOrPanic(t *testing.T) {
+	b := NewBroker()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			ch, err := b.Subscribe("news")
+			if err == nil && ch == nil {
+				t.Errorf("Subscribe returned (nil, nil)")
+				return
+			}
+			// If it succeeds, don't read; Close must still be able to close it.
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		time.Sleep(10 * time.Millisecond)
+		_ = b.Close()
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		// ok
+	case <-time.After(1 * time.Second):
+		t.Fatalf("subscribe/close race did not complete in time (possible deadlock)")
 	}
 }
