@@ -1,6 +1,8 @@
 package pubsub_test
 
 import (
+	"fmt"
+	"sync"
 	"testing"
 	"time"
 
@@ -220,5 +222,177 @@ func TestBroker_Fanout_OrderPreservedPerSubscriber(t *testing.T) {
 		if got2 != want {
 			t.Fatalf("sub2 message %d: got %q, want %q", i, got2, want)
 		}
+	}
+}
+
+func TestBroker_ConcurrentSubscribeSameTopic_DoesNotPanicOrRace(t *testing.T) {
+	b := NewBroker()
+
+	const subs = 100
+
+	var wg sync.WaitGroup
+	wg.Add(subs)
+
+	for range subs {
+		go func() {
+			defer wg.Done()
+			ch, err := b.Subscribe("news")
+			if err != nil {
+				t.Errorf("Subscribe returned error: %v", err)
+				return
+			}
+			if ch == nil {
+				t.Errorf("Subscribe returned nil channel")
+			}
+		}()
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		// ok
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("concurrent Subscribe did not complete in time (possible deadlock)")
+	}
+}
+
+func TestBroker_ConcurrentPublishSameTopic_DoesNotPanicOrRace(t *testing.T) {
+	b := NewBroker()
+
+	// Ensure there is at least one subscriber so Publish actually iterates channels.
+	ch, err := b.Subscribe("news")
+	if err != nil {
+		t.Fatalf("Subscribe returned error: %v", err)
+	}
+
+	const pubs = 100
+
+	var wg sync.WaitGroup
+	wg.Add(pubs)
+
+	for i := range pubs {
+		go func(i int) {
+			defer wg.Done()
+			if err := b.Publish("news", fmt.Sprintf("m-%d", i)); err != nil {
+				t.Errorf("Publish returned error: %v", err)
+			}
+		}(i)
+	}
+
+	// Wait for publishes to finish; we don't assert all deliveries yet (that can be flaky
+	// depending on buffering), but this should not panic or data race.
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		// ok
+	case <-time.After(500 * time.Millisecond):
+		t.Fatalf("concurrent Publish did not complete in time (possible deadlock)")
+	}
+
+	// Drain at least one message to ensure subscriber is functional.
+	_ = recvOne(t, ch, 200*time.Millisecond)
+}
+
+func TestBroker_ConcurrentSubscribeAndPublish_NoPanicAndReceivesSomeMessages(t *testing.T) {
+	b := NewBroker()
+
+	const (
+		subs      = 50
+		pubs      = 200
+		topic     = "news"
+		deadline  = 800 * time.Millisecond
+		drainTime = 400 * time.Millisecond
+	)
+
+	// Start a handful of subscribers concurrently.
+	subsChans := make([]<-chan string, 0, subs)
+
+	var subMu sync.Mutex
+	var subWG sync.WaitGroup
+	subWG.Add(subs)
+
+	for range subs {
+		go func() {
+			defer subWG.Done()
+			ch, err := b.Subscribe(topic)
+			if err != nil {
+				t.Errorf("Subscribe returned error: %v", err)
+				return
+			}
+			subMu.Lock()
+			subsChans = append(subsChans, ch)
+			subMu.Unlock()
+		}()
+	}
+
+	// In parallel, publish a bunch of messages.
+	var pubWG sync.WaitGroup
+	pubWG.Add(pubs)
+
+	for i := range pubs {
+		go func(i int) {
+			defer pubWG.Done()
+			_ = b.Publish(topic, fmt.Sprintf("m-%d", i))
+		}(i)
+	}
+
+	// Wait for completion (or deadlock).
+	allDone := make(chan struct{})
+	go func() {
+		subWG.Wait()
+		pubWG.Wait()
+		close(allDone)
+	}()
+
+	select {
+	case <-allDone:
+		// ok
+	case <-time.After(deadline):
+		t.Fatalf("concurrent Subscribe/Publish did not complete in time (possible deadlock)")
+	}
+
+	// Now confirm at least one subscriber received at least one message.
+	// We intentionally keep this weak to avoid flakiness due to timing/buffering.
+	subMu.Lock()
+	localSubs := append([]<-chan string(nil), subsChans...)
+	subMu.Unlock()
+
+	if len(localSubs) == 0 {
+		t.Fatalf("expected at least one subscriber channel")
+	}
+
+	received := make(chan struct{}, 1)
+	stop := time.After(drainTime)
+
+	// Try to read from a few subscriber channels until we get at least one message.
+	for _, ch := range localSubs {
+		go func(ch <-chan string) {
+			select {
+			case <-ch:
+				select {
+				case received <- struct{}{}:
+				default:
+				}
+			case <-stop:
+				return
+			}
+		}(ch)
+	}
+
+	select {
+	case <-received:
+		// ok
+	case <-time.After(drainTime + 100*time.Millisecond):
+		t.Fatalf("expected at least one subscriber to receive at least one message under concurrency")
 	}
 }

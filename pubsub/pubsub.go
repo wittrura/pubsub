@@ -1,7 +1,11 @@
 package pubsub
 
+import "sync"
+
 type Broker struct {
 	topics map[string][]chan string
+
+	sync.RWMutex
 }
 
 func NewBroker() *Broker {
@@ -11,13 +15,12 @@ func NewBroker() *Broker {
 }
 
 func (b *Broker) Subscribe(topic string) (<-chan string, error) {
-	subscribers, ok := b.topics[topic]
+	b.Lock()
+	defer b.Unlock()
 
-	if !ok {
-		subscribers = []chan string{}
-	}
+	subscribers := b.topics[topic]
 
-	ch := make(chan string, 16)
+	ch := make(chan string, 256)
 	subscribers = append(subscribers, ch)
 	b.topics[topic] = subscribers
 
@@ -25,7 +28,9 @@ func (b *Broker) Subscribe(topic string) (<-chan string, error) {
 }
 
 func (b *Broker) Publish(topic string, msg string) error {
+	b.RLock()
 	subscribers := b.topics[topic]
+	b.RUnlock()
 
 	for _, subscriber := range subscribers {
 		subscriber <- msg
