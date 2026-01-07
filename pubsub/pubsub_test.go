@@ -1,6 +1,7 @@
 package pubsub_test
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"sync"
@@ -576,4 +577,309 @@ func TestBroker_Close_RacingWithSubscribe_DoesNotDeadlockOrPanic(t *testing.T) {
 	case <-time.After(1 * time.Second):
 		t.Fatalf("subscribe/close race did not complete in time (possible deadlock)")
 	}
+}
+
+func TestBroker_SubscribeWithContext_CancelClosesSubscriberChannel(t *testing.T) {
+	b := NewBroker()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ch, err := b.SubscribeWithContext(ctx, "news")
+	if err != nil {
+		t.Fatalf("SubscribeWithContext returned error: %v", err)
+	}
+	if ch == nil {
+		t.Fatalf("SubscribeWithContext returned nil channel")
+	}
+
+	// Ensure it's live.
+	if err := b.Publish("news", "hello"); err != nil {
+		t.Fatalf("Publish returned error: %v", err)
+	}
+	select {
+	case <-ch:
+	case <-time.After(200 * time.Millisecond):
+		t.Fatalf("timed out waiting to receive initial message")
+	}
+
+	// Cancel should close the subscriber channel.
+	cancel()
+
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Fatalf("expected channel to be closed after cancel")
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatalf("timed out waiting for subscriber channel to close after cancel")
+	}
+}
+
+func TestBroker_SubscribeWithContext_AfterCancel_NoFurtherMessagesDelivered(t *testing.T) {
+	b := NewBroker()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ch, err := b.SubscribeWithContext(ctx, "news")
+	if err != nil {
+		t.Fatalf("SubscribeWithContext returned error: %v", err)
+	}
+
+	cancel()
+
+	// Wait for close.
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Fatalf("expected closed channel after cancel")
+		}
+	case <-time.After(300 * time.Millisecond):
+		t.Fatalf("timed out waiting for channel close")
+	}
+
+	// Publish should not block and should not deliver to the canceled subscriber.
+	if err := b.Publish("news", "x"); err != nil {
+		// If broker is still open, this should be nil; cancellation should not close broker.
+		t.Fatalf("Publish returned unexpected error: %v", err)
+	}
+}
+
+func TestBroker_SubscribeWithContext_AfterClose_ReturnsErrClosed(t *testing.T) {
+	b := NewBroker()
+	_ = b.Close()
+
+	ch, err := b.SubscribeWithContext(context.Background(), "news")
+	if err == nil {
+		t.Fatalf("expected error, got nil")
+	}
+	if ch != nil {
+		t.Fatalf("expected nil channel on error, got non-nil")
+	}
+	if !errors.Is(err, ErrClosed) {
+		t.Fatalf("expected errors.Is(err, ErrClosed)=true; got err=%v", err)
+	}
+}
+
+func TestBroker_CancelRacingWithPublish_DoesNotPanicOrDeadlock(t *testing.T) {
+	b := NewBroker()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ch, err := b.SubscribeWithContext(ctx, "news")
+	if err != nil {
+		t.Fatalf("SubscribeWithContext returned error: %v", err)
+	}
+
+	// Drain in background so we don't accidentally block publishers due to buffering.
+	stopDrain := make(chan struct{})
+	var drainWG sync.WaitGroup
+	drainWG.Add(1)
+	go func() {
+		defer drainWG.Done()
+		for {
+			select {
+			case <-stopDrain:
+				return
+			case _, ok := <-ch:
+				if !ok {
+					return
+				}
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 500; i++ {
+			_ = b.Publish("news", "x") // may succeed; cancellation should not crash it
+		}
+	}()
+
+	go func() {
+		defer wg.Done()
+		time.Sleep(10 * time.Millisecond)
+		cancel()
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		// ok
+	case <-time.After(1 * time.Second):
+		t.Fatalf("cancel/publish race did not complete in time (possible deadlock)")
+	}
+
+	close(stopDrain)
+	drainWG.Wait()
+}
+
+func TestBroker_CancelRacingWithClose_DoesNotPanicOrDeadlock(t *testing.T) {
+	b := NewBroker()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	ch, err := b.SubscribeWithContext(ctx, "news")
+	if err != nil {
+		t.Fatalf("SubscribeWithContext returned error: %v", err)
+	}
+
+	// Drain in background to avoid blocking on sends.
+	stopDrain := make(chan struct{})
+	var drainWG sync.WaitGroup
+	drainWG.Add(1)
+	go func() {
+		defer drainWG.Done()
+		for {
+			select {
+			case <-stopDrain:
+				return
+			case _, ok := <-ch:
+				if !ok {
+					return
+				}
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	wg.Add(2)
+
+	go func() {
+		defer wg.Done()
+		time.Sleep(10 * time.Millisecond)
+		cancel()
+	}()
+
+	go func() {
+		defer wg.Done()
+		_ = b.Close()
+	}()
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	select {
+	case <-done:
+		// ok
+	case <-time.After(1 * time.Second):
+		t.Fatalf("cancel/close race did not complete in time (possible deadlock)")
+	}
+
+	close(stopDrain)
+	drainWG.Wait()
+}
+
+func assertChannelClosed(t *testing.T, ch <-chan string, d time.Duration) {
+	t.Helper()
+	select {
+	case _, ok := <-ch:
+		if ok {
+			t.Fatalf("expected channel to be closed (ok=false), but it was open")
+		}
+	case <-time.After(d):
+		t.Fatalf("timed out waiting for channel to close")
+	}
+}
+
+func TestBroker_Close_ClosesAllSubscriberChannels_MultipleSubscribers(t *testing.T) {
+	b := NewBroker()
+
+	const n = 10
+	subs := make([]<-chan string, 0, n)
+
+	for range n {
+		ch, err := b.Subscribe("news")
+		if err != nil {
+			t.Fatalf("Subscribe returned error: %v", err)
+		}
+		subs = append(subs, ch)
+	}
+
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close returned error: %v", err)
+	}
+
+	for i, ch := range subs {
+		t.Run("sub_"+string(rune('A'+i)), func(t *testing.T) {
+			assertChannelClosed(t, ch, 300*time.Millisecond)
+		})
+	}
+}
+
+func TestBroker_SubscribeWithContext_Cancel_ClosesEachChannel_MultipleSubscribers(t *testing.T) {
+	b := NewBroker()
+
+	const n = 10
+	subs := make([]<-chan string, 0, n)
+	cancels := make([]context.CancelFunc, 0, n)
+
+	for range n {
+		ctx, cancel := context.WithCancel(context.Background())
+		ch, err := b.SubscribeWithContext(ctx, "news")
+		if err != nil {
+			t.Fatalf("SubscribeWithContext returned error: %v", err)
+		}
+		subs = append(subs, ch)
+		cancels = append(cancels, cancel)
+	}
+
+	// Cancel all subscriptions.
+	for _, cancel := range cancels {
+		cancel()
+	}
+
+	// Every subscriber channel should be closed.
+	for i, ch := range subs {
+		t.Run("sub_"+string(rune('A'+i)), func(t *testing.T) {
+			assertChannelClosed(t, ch, 500*time.Millisecond)
+		})
+	}
+}
+
+func TestBroker_CloseAfterSomeCancels_ClosesRemainingSubscriberChannels(t *testing.T) {
+	b := NewBroker()
+
+	// Create a few subscriptions we will cancel, and a few we won't.
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	ctx2, cancel2 := context.WithCancel(context.Background())
+
+	c1, err := b.SubscribeWithContext(ctx1, "news")
+	if err != nil {
+		t.Fatalf("SubscribeWithContext returned error: %v", err)
+	}
+	c2, err := b.SubscribeWithContext(ctx2, "news")
+	if err != nil {
+		t.Fatalf("SubscribeWithContext returned error: %v", err)
+	}
+
+	keep1, err := b.Subscribe("news")
+	if err != nil {
+		t.Fatalf("Subscribe returned error: %v", err)
+	}
+	keep2, err := b.Subscribe("news")
+	if err != nil {
+		t.Fatalf("Subscribe returned error: %v", err)
+	}
+
+	// Cancel two of them.
+	cancel1()
+	cancel2()
+
+	assertChannelClosed(t, c1, 500*time.Millisecond)
+	assertChannelClosed(t, c2, 500*time.Millisecond)
+
+	// Now Close must still close the remaining subscriptions.
+	if err := b.Close(); err != nil {
+		t.Fatalf("Close returned error: %v", err)
+	}
+
+	assertChannelClosed(t, keep1, 300*time.Millisecond)
+	assertChannelClosed(t, keep2, 300*time.Millisecond)
 }

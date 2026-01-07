@@ -1,34 +1,41 @@
 package pubsub
 
 import (
+	"context"
 	"errors"
 )
 
 type Broker struct {
-	topics map[string][]chan string
+	topics map[string]map[chan string]*subscriber
 
 	subscribe chan subscribeCommand
 	publish   chan publishCommand
 	close     chan closeCommand
+	cancel    chan cancelCommand
 
 	isClosed bool
 }
 
 func NewBroker() *Broker {
 	b := &Broker{
-		topics:    make(map[string][]chan string),
+		topics:    make(map[string]map[chan string]*subscriber),
 		subscribe: make(chan subscribeCommand, 256),
 		publish:   make(chan publishCommand, 256),
 		close:     make(chan closeCommand, 256),
+		cancel:    make(chan cancelCommand, 256),
 	}
 	go b.run()
 	return b
 }
 
 func (b *Broker) Subscribe(topic string) (<-chan string, error) {
+	return b.SubscribeWithContext(context.Background(), topic)
+}
+
+func (b *Broker) SubscribeWithContext(ctx context.Context, topic string) (<-chan string, error) {
 	ch := make(chan subscribeReply, 1)
 	defer close(ch)
-	b.subscribe <- subscribeCommand{topic: topic, reply: ch}
+	b.subscribe <- subscribeCommand{topic: topic, reply: ch, ctx: ctx}
 	reply := <-ch
 
 	return reply.subscriber, reply.err
@@ -56,6 +63,7 @@ var ErrClosed = errors.New("broker is closed")
 
 type subscribeCommand struct {
 	topic string
+	ctx   context.Context
 	reply chan subscribeReply
 }
 
@@ -82,6 +90,11 @@ type closeReply struct {
 	err error
 }
 
+type cancelCommand struct {
+	topic string
+	ch    chan string
+}
+
 func (b *Broker) run() {
 	for {
 		select {
@@ -94,8 +107,15 @@ func (b *Broker) run() {
 			subscribers := b.topics[cmd.topic]
 
 			ch := make(chan string, 256)
-			subscribers = append(subscribers, ch)
+			if subscribers == nil {
+				subscribers = make(map[chan string]*subscriber)
+			}
+			subscribers[ch] = &subscriber{ch: ch, ctx: cmd.ctx}
 			b.topics[cmd.topic] = subscribers
+			go func() {
+				<-cmd.ctx.Done()
+				b.cancel <- cancelCommand{topic: cmd.topic, ch: ch}
+			}()
 
 			cmd.reply <- subscribeReply{subscriber: ch, err: nil}
 		case cmd := <-b.publish:
@@ -106,7 +126,7 @@ func (b *Broker) run() {
 
 			subscribers := b.topics[cmd.topic]
 			for _, subscriber := range subscribers {
-				subscriber <- cmd.msg
+				subscriber.ch <- cmd.msg
 			}
 
 			cmd.reply <- publishreply{err: nil}
@@ -118,11 +138,23 @@ func (b *Broker) run() {
 
 			b.isClosed = true
 			for _, subscribers := range b.topics {
-				for _, subscriber := range subscribers {
-					close(subscriber)
+				for ch, subscriber := range subscribers {
+					delete(subscribers, ch)
+					close(subscriber.ch)
 				}
 			}
 			cmd.reply <- closeReply{err: nil}
+		case cmd := <-b.cancel:
+			subscribers := b.topics[cmd.topic]
+			if subscriber, ok := subscribers[cmd.ch]; ok {
+				delete(subscribers, subscriber.ch)
+				close(subscriber.ch)
+			}
 		}
 	}
+}
+
+type subscriber struct {
+	ch  chan string
+	ctx context.Context
 }
